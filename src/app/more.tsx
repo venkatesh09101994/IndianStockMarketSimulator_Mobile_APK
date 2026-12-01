@@ -16,7 +16,7 @@ import { testAiConnection } from '@/ai/provider';
 import { getAppState, isReplayMode, setAppState } from '@/db/app-state';
 import { refreshQuotes } from '@/providers/price';
 
-export default function SettingsScreen() {
+export default function MoreScreen() {
   const db = useSQLiteContext();
 
   const initialAi = getAiConfig(db);

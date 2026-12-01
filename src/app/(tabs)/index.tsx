@@ -44,7 +44,7 @@ export default function MarketScreen() {
         right={
           <View style={styles.headerRight}>
             <Pressable
-              onPress={() => router.push('/settings' as never)}
+              onPress={() => router.push('/more' as never)}
               hitSlop={12}
               accessibilityLabel="Settings">
               <Text style={styles.settingsText}>Settings</Text>

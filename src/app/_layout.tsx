@@ -40,7 +40,7 @@ export default function RootLayout() {
             contentStyle: { backgroundColor: Colors.background },
           }}>
           <Stack.Screen name="(tabs)" />
-          <Stack.Screen name="settings" />
+          <Stack.Screen name="more" />
         </Stack>
         <StatusBar style="light" />
       </ThemeProvider>
