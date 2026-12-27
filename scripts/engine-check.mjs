@@ -6,7 +6,7 @@ import { getAiStatus, setAiConfig } from '../src/ai/config.ts';
 import { setAppState } from '../src/db/app-state.ts';
 import { migrate } from '../src/db/schema.ts';
 import { getCashPaise } from '../src/db/wallet.ts';
-import { placeOrder, runTradingEngine } from '../src/engine/trading.ts';
+import { placeOrder, runTradingEngine, squareOffMisPositions } from '../src/engine/trading.ts';
 import { refreshQuotes } from '../src/providers/price/index.ts';
 
 class Db {
@@ -142,5 +142,59 @@ setAiConfig(db, {
 });
 assert.equal(getAiStatus(db).configured, true);
 assert.equal(getAiStatus(db).maskedKey, 'sk••••ey');
+
+// MIS auto square-off runs only after 15:15 IST when replay is off.
+function makeMisDb() {
+  const fresh = new Db();
+  migrate(fresh);
+  fresh.execSync(`
+    INSERT INTO stocks (id, symbol, yf_symbol, company_name, is_active)
+    VALUES (1, 'TEST', 'TEST.NS', 'Test Co', 1);
+    INSERT INTO latest_quotes
+      (stock_id, price, prev_close, open, day_high, day_low, volume,
+       day_change, day_change_pct, updated_at)
+    VALUES (1, 110000, 100000, 100000, 110000, 100000, 1000, 10000, 10, 0);
+    INSERT INTO wallet (id, cash_paise, updated_at) VALUES (1, 10000000, 0);
+    INSERT INTO positions
+      (stock_id, trade_date, net_quantity, avg_price, margin_blocked,
+       realized_pnl, is_open, closed_at)
+    VALUES (1, '2026-12-27', 10, 100000, 20000, 0, 1, NULL);
+  `);
+  setAppState(fresh, 'replay_mode', 'false');
+  return fresh;
+}
+
+const squareOffTime = new Date('2026-12-27T09:50:00Z'); // 15:20 IST
+const squareDb = makeMisDb();
+assert.equal(squareOffMisPositions(squareDb, squareOffTime), 1);
+const closedPosition = squareDb.getFirstSync(
+  'SELECT net_quantity AS qty, is_open AS open, margin_blocked AS margin FROM positions WHERE stock_id = 1',
+);
+assert.equal(closedPosition.qty, 0);
+assert.equal(closedPosition.open, 0);
+assert.equal(closedPosition.margin, 0);
+const squareTrade = squareDb.getFirstSync(
+  "SELECT reason, quantity, price, charges, realized_pnl AS pnl FROM trades WHERE reason = 'SQUARE_OFF'",
+);
+assert.equal(squareTrade.reason, 'SQUARE_OFF');
+assert.equal(squareTrade.quantity, 10);
+assert.equal(squareTrade.price, 110000);
+assert.equal(squareTrade.pnl, 100000 - squareTrade.charges);
+assert.equal(getCashPaise(squareDb), 10000000 + 20000 + 100000 - squareTrade.charges);
+assert.equal(squareOffMisPositions(squareDb, squareOffTime), 0);
+
+const replaySquareDb = makeMisDb();
+setAppState(replaySquareDb, 'replay_mode', 'true');
+assert.equal(squareOffMisPositions(replaySquareDb, squareOffTime), 0);
+assert.equal(
+  replaySquareDb.getFirstSync('SELECT net_quantity AS qty FROM positions WHERE stock_id = 1')?.qty,
+  10,
+);
+
+const earlySquareDb = makeMisDb();
+assert.equal(
+  squareOffMisPositions(earlySquareDb, new Date('2026-12-27T09:40:00Z')), // 15:10 IST
+  0,
+);
 
 console.log('trading engine and provider checks passed');

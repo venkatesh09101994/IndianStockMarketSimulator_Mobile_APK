@@ -15,7 +15,7 @@
  */
 
 /** Bump when adding a migration to [MIGRATIONS]. */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 /** The subset of `SQLiteDatabase` that migrations need. */
 interface MigrateDb {
@@ -215,6 +215,34 @@ const MIGRATIONS: Record<number, Migration> = {
     db.execSync(
       'UPDATE holdings SET cost_total_paise = quantity * avg_buy_price WHERE cost_total_paise IS NULL;',
     );
+  },
+  4: (db) => {
+    // Auto square-off creates a trade without a user order.
+    db.execSync(`
+      CREATE TABLE trades_v4 (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        order_id      INTEGER UNIQUE REFERENCES orders(id) ON DELETE CASCADE,
+        stock_id      INTEGER NOT NULL REFERENCES stocks(id) ON DELETE CASCADE,
+        side          TEXT    NOT NULL,
+        product_type  TEXT    NOT NULL,
+        quantity      INTEGER NOT NULL,
+        price         INTEGER NOT NULL,
+        total_value   INTEGER NOT NULL,
+        charges       INTEGER NOT NULL DEFAULT 0,
+        realized_pnl  INTEGER,
+        reason        TEXT    NOT NULL DEFAULT 'USER',
+        executed_at   INTEGER NOT NULL
+      );
+      INSERT INTO trades_v4
+        (id, order_id, stock_id, side, product_type, quantity, price,
+         total_value, charges, realized_pnl, reason, executed_at)
+      SELECT id, order_id, stock_id, side, product_type, quantity, price,
+             total_value, charges, realized_pnl, reason, executed_at
+        FROM trades;
+      DROP TABLE trades;
+      ALTER TABLE trades_v4 RENAME TO trades;
+      CREATE INDEX IF NOT EXISTS idx_trades_stock ON trades(stock_id);
+    `);
   },
 };
 
