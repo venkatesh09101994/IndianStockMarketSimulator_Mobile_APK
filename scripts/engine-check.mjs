@@ -197,4 +197,96 @@ assert.equal(
   0,
 );
 
+// Reusable fresh DB for isolated scenario checks.
+function makeScenarioDb() {
+  const fresh = new Db();
+  migrate(fresh);
+  fresh.execSync(`
+    INSERT INTO stocks (id, symbol, yf_symbol, company_name, is_active)
+    VALUES (1, 'TEST', 'TEST.NS', 'Test Co', 1);
+    INSERT INTO latest_quotes
+      (stock_id, price, prev_close, open, day_high, day_low, volume,
+       day_change, day_change_pct, updated_at)
+    VALUES (1, 10000, 9900, 9950, 10100, 9850, 1000, 100, 1, 0);
+    INSERT INTO wallet (id, cash_paise, updated_at) VALUES (1, 10000000, 0);
+  `);
+  setAppState(fresh, 'replay_mode', 'true');
+  return fresh;
+}
+
+// 1. CNC round-trip: exact charge-inclusive cost basis, no paise drift.
+const cncDb = makeScenarioDb();
+const cncBuy = placeOrder(cncDb, order({ quantity: 3 }));
+const cncBuyCharges = cncDb.getFirstSync(
+  'SELECT charges FROM trades WHERE order_id = ?', cncBuy.orderId,
+).charges;
+const cncSell = placeOrder(cncDb, order({ side: 'SELL', quantity: 3 }));
+const cncSellCharges = cncDb.getFirstSync(
+  'SELECT charges FROM trades WHERE order_id = ?', cncSell.orderId,
+).charges;
+assert.equal(
+  cncDb.getFirstSync('SELECT realized_pnl AS pnl FROM trades WHERE order_id = ?', cncSell.orderId)?.pnl,
+  -(cncBuyCharges + cncSellCharges),
+);
+assert.equal(getCashPaise(cncDb), 10000000 - cncBuyCharges - cncSellCharges);
+assert.equal(cncDb.getFirstSync('SELECT COUNT(*) AS n FROM holdings')?.n, 0);
+
+// 2. MIS flip: BUY 10 then SELL 15 closes 10 and opens a 5-share short.
+const misFlipDb = makeScenarioDb();
+placeOrder(misFlipDb, order({ productType: 'MIS', quantity: 10 }));
+placeOrder(misFlipDb, order({ side: 'SELL', productType: 'MIS', quantity: 15 }));
+const flipped = misFlipDb.getFirstSync(
+  'SELECT net_quantity AS qty, margin_blocked AS margin FROM positions WHERE stock_id = 1',
+);
+assert.equal(flipped.qty, -5);
+assert.equal(flipped.margin, 10000); // 5 * 10000 * 20%
+const flipCharges = misFlipDb.getAllSync('SELECT charges FROM trades').reduce(
+  (sum, row) => sum + row.charges, 0,
+);
+assert.equal(getCashPaise(misFlipDb), 10000000 - flipped.margin - flipCharges);
+
+// 3. Pending LIMIT stays pending, fills once when price crosses, never double-fills.
+const pendingDb = makeScenarioDb();
+const resting = placeOrder(pendingDb, order({ orderType: 'LIMIT', quantity: 2, limitPrice: 9000 }));
+assert.equal(resting.status, 'PENDING');
+const blocked = pendingDb.getFirstSync('SELECT blocked_amount AS b FROM orders WHERE id = ?', resting.orderId).b;
+assert.equal(getCashPaise(pendingDb), 10000000 - blocked);
+assert.equal(runTradingEngine(pendingDb), 0);
+pendingDb.runSync('UPDATE latest_quotes SET price = 8900 WHERE stock_id = 1');
+assert.equal(runTradingEngine(pendingDb), 1);
+assert.equal(
+  pendingDb.getFirstSync('SELECT status FROM orders WHERE id = ?', resting.orderId)?.status,
+  'FILLED',
+);
+const cashAfterFill = getCashPaise(pendingDb);
+assert.equal(runTradingEngine(pendingDb), 0);
+assert.equal(getCashPaise(pendingDb), cashAfterFill);
+assert.equal(pendingDb.getAllSync('SELECT id FROM trades').length, 1);
+
+// 4. Rejecting a pending order releases blocked funds exactly once.
+const rejectDb = makeScenarioDb();
+const expired = placeOrder(rejectDb, order({ orderType: 'LIMIT', quantity: 2, limitPrice: 9000 }));
+const expiryBlock = rejectDb.getFirstSync('SELECT blocked_amount AS b FROM orders WHERE id = ?', expired.orderId).b;
+assert.equal(getCashPaise(rejectDb), 10000000 - expiryBlock);
+rejectDb.runSync('UPDATE orders SET expires_at = 1 WHERE id = ?', expired.orderId);
+assert.equal(runTradingEngine(rejectDb), 1);
+assert.equal(
+  rejectDb.getFirstSync('SELECT status FROM orders WHERE id = ?', expired.orderId)?.status,
+  'EXPIRED',
+);
+assert.equal(getCashPaise(rejectDb), 10000000);
+assert.equal(
+  rejectDb.getAllSync("SELECT COUNT(*) AS n FROM wallet_transactions WHERE type = 'ORDER_RELEASE'")[0].n,
+  1,
+);
+const releaseCount = rejectDb.getAllSync(
+  "SELECT COUNT(*) AS n FROM wallet_transactions WHERE type = 'ORDER_RELEASE'",
+)[0].n;
+assert.equal(runTradingEngine(rejectDb), 0);
+assert.equal(getCashPaise(rejectDb), 10000000);
+assert.equal(
+  rejectDb.getAllSync("SELECT COUNT(*) AS n FROM wallet_transactions WHERE type = 'ORDER_RELEASE'")[0].n,
+  releaseCount,
+);
+
 console.log('trading engine and provider checks passed');
