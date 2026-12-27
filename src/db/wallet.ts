@@ -28,7 +28,7 @@ export function addWalletTransaction(
     type: string;
     amount: number;
     balanceAfter: number;
-    refOrderId?: number;
+    refOrderId?: number | null;
     note?: string;
   },
 ): void {

@@ -13,6 +13,7 @@ import {
   CIRCUIT_LIMIT_PERCENT,
   MARKET_CLOSE_MINUTES,
   MIS_MARGIN_PERCENT,
+  SQUARE_OFF_MINUTES,
 } from '../constants/trading';
 import { isReplayMode } from '../db/app-state';
 import {
@@ -28,6 +29,7 @@ import { formatMoney } from '../utils/format';
 import { estimateChargesPaise } from '../utils/charges';
 import {
   getIstDateKey,
+  getIstMinutes,
   isMisAllowed,
   isTradingSessionOpen,
 } from '../utils/market-clock';
@@ -317,6 +319,47 @@ function executeLimitOrSl(db: SQLiteDatabase, order: OrderRow): boolean {
   return false;
 }
 
+/** Shared cash/ledger effects for closing an MIS leg (order fill or square-off). */
+function applyMisClose(
+  db: SQLiteDatabase,
+  refOrderId: number | null,
+  symbol: string,
+  closingQty: number,
+  releasedMargin: number,
+  pnl: number,
+  charges: number,
+): void {
+  let balance = getCashPaise(db) + releasedMargin;
+  setCashPaise(db, balance);
+  addWalletTransaction(db, {
+    type: 'MARGIN_RELEASE',
+    amount: releasedMargin,
+    balanceAfter: balance,
+    refOrderId,
+    note: `Released margin for ${closingQty} ${symbol}`,
+  });
+  balance += pnl;
+  setCashPaise(db, balance);
+  addWalletTransaction(db, {
+    type: 'PNL_INTRADAY',
+    amount: pnl,
+    balanceAfter: balance,
+    refOrderId,
+    note: `Intraday P&L for ${symbol}`,
+  });
+  balance -= charges;
+  setCashPaise(db, balance);
+  if (charges > 0) {
+    addWalletTransaction(db, {
+      type: 'FEE',
+      amount: -charges,
+      balanceAfter: balance,
+      refOrderId,
+      note: refOrderId ? `Charges for order #${refOrderId}` : `Square-off charges for ${symbol}`,
+    });
+  }
+}
+
 /** Applies one fill to cash, holdings or MIS position, then records the trade. */
 function executeOrderInternal(
   db: SQLiteDatabase,
@@ -538,36 +581,16 @@ function executeOrderInternal(
       realized += closingPnl - closingCharges;
       realizedPnl = closingPnl - closingCharges;
 
+      applyMisClose(
+        db,
+        order.id,
+        order.symbol,
+        closingQty,
+        closingReleasedMargin,
+        closingPnl,
+        closingCharges,
+      );
       marginBlocked -= closingReleasedMargin;
-      let balance = getCashPaise(db) + closingReleasedMargin;
-      setCashPaise(db, balance);
-      addWalletTransaction(db, {
-        type: 'MARGIN_RELEASE',
-        amount: closingReleasedMargin,
-        balanceAfter: balance,
-        refOrderId: order.id,
-        note: `Released margin for ${closingQty} ${order.symbol}`,
-      });
-      balance += closingPnl;
-      setCashPaise(db, balance);
-      addWalletTransaction(db, {
-        type: 'PNL_INTRADAY',
-        amount: closingPnl,
-        balanceAfter: balance,
-        refOrderId: order.id,
-        note: `Intraday P&L for ${order.symbol}`,
-      });
-      balance -= closingCharges;
-      setCashPaise(db, balance);
-      if (closingCharges > 0) {
-        addWalletTransaction(db, {
-          type: 'FEE',
-          amount: -closingCharges,
-          balanceAfter: balance,
-          refOrderId: order.id,
-          note: `Charges for order #${order.id}`,
-        });
-      }
     }
 
     if (openingQty > 0) {
@@ -745,10 +768,94 @@ function processPendingInternal(db: SQLiteDatabase): number {
   return executed;
 }
 
+/**
+ * Squares off open MIS positions at 15:15 IST in live mode, releasing margin
+ * and realizing P&L. Replay mode keeps 24/7 trading without forced close.
+ */
+export function squareOffMisPositions(
+  db: SQLiteDatabase,
+  now: Date = new Date(),
+): number {
+  if (isReplayMode(db) || getIstMinutes(now) < SQUARE_OFF_MINUTES) return 0;
+
+  const open = db.getAllSync<{
+    id: number;
+    stockId: number;
+    symbol: string;
+    netQuantity: number;
+    avgPrice: number;
+    marginBlocked: number;
+    realizedPnl: number;
+    price: number | null;
+  }>(
+    `SELECT p.id, p.stock_id AS stockId, s.symbol,
+            p.net_quantity AS netQuantity, p.avg_price AS avgPrice,
+            p.margin_blocked AS marginBlocked, p.realized_pnl AS realizedPnl,
+            q.price
+       FROM positions p
+       JOIN stocks s        ON s.id = p.stock_id
+       LEFT JOIN latest_quotes q ON q.stock_id = p.stock_id
+      WHERE p.is_open = 1 AND p.net_quantity != 0`,
+  );
+
+  const timestamp = now.getTime();
+  let closed = 0;
+  for (const position of open) {
+    const fillPrice = position.price;
+    if (typeof fillPrice !== 'number' || !Number.isFinite(fillPrice) || fillPrice <= 0) {
+      continue;
+    }
+    const qty = Math.abs(position.netQuantity);
+    const pnl =
+      position.netQuantity > 0
+        ? (fillPrice - position.avgPrice) * qty
+        : (position.avgPrice - fillPrice) * qty;
+    const closingSide: OrderSide = position.netQuantity > 0 ? 'SELL' : 'BUY';
+    const charges = estimateChargesPaise(closingSide, 'MIS', qty, fillPrice);
+    const realizedPnl = pnl - charges;
+
+    applyMisClose(
+      db,
+      null,
+      position.symbol,
+      qty,
+      position.marginBlocked,
+      pnl,
+      charges,
+    );
+    db.runSync(
+      `UPDATE positions
+          SET net_quantity = 0, avg_price = 0, margin_blocked = 0,
+              realized_pnl = ?, is_open = 0, closed_at = ?
+        WHERE id = ?`,
+      position.realizedPnl + realizedPnl,
+      timestamp,
+      position.id,
+    );
+    db.runSync(
+      `INSERT INTO trades
+         (order_id, stock_id, side, product_type, quantity, price,
+          total_value, charges, realized_pnl, reason, executed_at)
+       VALUES (NULL, ?, ?, 'MIS', ?, ?, ?, ?, ?, 'SQUARE_OFF', ?)`,
+      position.stockId,
+      closingSide,
+      qty,
+      fillPrice,
+      qty * fillPrice,
+      charges,
+      realizedPnl,
+      timestamp,
+    );
+    closed += 1;
+  }
+  return closed;
+}
+
 /** Called on launch and whenever the order book is opened. Returns fills + expiries. */
 export function runTradingEngine(db: SQLiteDatabase): number {
   let handled = 0;
   db.withTransactionSync(() => {
+    handled += squareOffMisPositions(db);
     handled += expirePendingInternal(db);
     handled += processPendingInternal(db);
   });

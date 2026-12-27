@@ -15,6 +15,7 @@ import { getAiConfig, getAiStatus, setAiConfig } from '@/ai/config';
 import { testAiConnection } from '@/ai/provider';
 import { getAppState, isReplayMode, setAppState } from '@/db/app-state';
 import { refreshQuotes } from '@/providers/price';
+import { isTradingSessionOpen } from '@/utils/market-clock';
 
 export default function MoreScreen() {
   const db = useSQLiteContext();
@@ -34,6 +35,7 @@ export default function MoreScreen() {
     return status.configured ? 'Configured.' : status.reason;
   });
   const [busy, setBusy] = useState(false);
+  const liveOffHours = !replayMode && !isTradingSessionOpen(db);
 
   async function switchSource(nextReplay: boolean) {
     setBusy(true);
@@ -123,13 +125,22 @@ export default function MoreScreen() {
             </Pressable>
             <Pressable
               onPress={() => switchSource(false)}
-              disabled={busy}
-              style={[styles.choice, !replayMode && styles.choiceSelected]}>
+              disabled={busy || liveOffHours}
+              style={[
+                styles.choice,
+                !replayMode && styles.choiceSelected,
+                liveOffHours && styles.choiceDisabled,
+              ]}>
               <Text style={[styles.choiceText, !replayMode && styles.choiceTextSelected]}>
                 Live NSE
               </Text>
             </Pressable>
           </View>
+          {liveOffHours ? (
+            <Text style={styles.meta}>
+              Live quotes are available during 09:15 - 15:30 IST on trading days.
+            </Text>
+          ) : null}
           <Text style={styles.meta}>Active provider: {provider}</Text>
           <Text style={styles.meta}>
             Last update:{' '}
@@ -265,6 +276,9 @@ const styles = StyleSheet.create({
   choiceSelected: {
     borderColor: Colors.accent,
     backgroundColor: Colors.accentSubtle,
+  },
+  choiceDisabled: {
+    opacity: 0.45,
   },
   choiceText: {
     color: Colors.textSecondary,
