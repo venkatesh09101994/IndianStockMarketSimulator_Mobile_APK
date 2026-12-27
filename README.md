@@ -1,56 +1,41 @@
-# Welcome to your Expo app 👋
+# Indian Stock Simulator (Android)
 
-This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
+Standalone Expo/React Native Android app that ports the IndianStockMarketSimulator desktop trading engine onto the phone. No PC or backend is required: SQLite, the order engine, quotes, and settings all run on-device.
 
-## Get started
+## What's inside
+- **5 tabs:** Market, Stocks, Watchlist, Portfolio, Orders, plus a stock detail screen with Buy/Sell ticket and a Settings screen (From Market header).
+- **On-device engine (`src/engine/trading.ts`):** CNC delivery holdings, MIS intraday with 5x leverage / 20% margin, wallet ledger, charges in integer paise, LIMIT / SL-M resting orders, expiry, and MIS auto square-off at 15:15 IST in live mode.
+- **Price sources (`src/providers/price/`):** offline replay (default, deterministic OHLC wave, 24/7, 60s refresh) and live Yahoo NSE spark quotes with replay fallback on failure. Switch in Settings.
+- **AI provider (`src/ai/`):** OpenAI-compatible `/chat/completions` config stored in `app_state`, single-stock analysis with 20%-of-cash guardrails, and a connection test. Shows a quiet "not configured" state by default.
+- **Local database (`src/db/schema.ts`):** single-user SQLite (no `users` table), epoch-ms timestamps, money always integer paise.
 
-1. Install dependencies
+## Requirements
+- Node.js 24+ (uses `node:sqlite` for `npm run engine:check`), Android SDK + JDK for local release builds.
 
-   ```bash
-   npm install
-   ```
-
-2. Start the app
-
-   ```bash
-   npx expo start
-   ```
-
-In the output, you'll find options to open the app in a
-
-- [development build](https://docs.expo.dev/develop/development-builds/introduction/)
-- [Android emulator](https://docs.expo.dev/workflow/android-studio-emulator/)
-- [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
-- [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
-
-You can start developing by editing the files inside the **src/app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
-
-## Get a fresh project
-
-When you're ready, run:
-
+## Verify
 ```bash
-npm run reset-project
+npm install
+npm run engine:check
+npx tsc --noEmit
+npx expo lint
 ```
 
-This command will move the starter code to the **example** directory and create a blank **src/app** directory where you can start developing.
+## Run in development
+```bash
+npx expo start
+```
 
-### Other setup steps
+## Build the release APK
+Continuous Native Generation applies: edit `app.json` and config plugins, never hand-edit `android/`.
 
-- To set up ESLint for linting, run `npx expo lint`, or follow our guide on ["Using ESLint and Prettier"](https://docs.expo.dev/guides/using-eslint/)
-- If you'd like to set up unit testing, follow our guide on ["Unit Testing with Jest"](https://docs.expo.dev/develop/unit-testing/)
-- Learn more about the TypeScript setup in this template in our guide on ["Using TypeScript"](https://docs.expo.dev/guides/typescript/)
+```powershell
+$env:ANDROID_HOME="$env:LOCALAPPDATA\Android\Sdk"
+$env:ANDROID_SDK_ROOT=$env:ANDROID_HOME
+$env:JAVA_HOME='C:\Program Files\Android\Android Studio\jbr'
+cd android
+.\gradlew.bat assembleRelease -PreactNativeArchitectures=arm64-v8a
+```
 
-## Learn more
+Copy `android/app/build/outputs/apk/release/app-release.apk` into `releases/` before publishing a GitHub release. Bump `app.json` and `package.json` versions together for every release so installs are distinguishable.
 
-To learn more about developing your project with Expo, look at the following resources:
-
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Learn Expo tutorial](https://docs.expo.dev/tutorial/introduction/): Follow a step-by-step tutorial where you'll create a project that runs on Android, iOS, and the web.
-
-## Join the community
-
-Join our community of developers creating universal apps.
-
-- [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
-- [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+Releases and APK downloads: https://github.com/venkatesh09101994/IndianStockMarketSimulator_Mobile_APK/releases
